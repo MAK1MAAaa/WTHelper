@@ -24,7 +24,7 @@ if __package__:
     from .gui_config import load_desktop_path, save_desktop_path
     from .gui_layout import build_layout, configure_styles
     from .runtime import is_frozen, project_root
-    from .gui_theme import PAPER
+    from .gui_theme import INK, PAPER
     from .window_chrome import apply_window_chrome
 else:
     import auto_chest
@@ -33,7 +33,7 @@ else:
     from gui_config import load_desktop_path, save_desktop_path
     from gui_layout import build_layout, configure_styles
     from runtime import is_frozen, project_root
-    from gui_theme import PAPER
+    from gui_theme import INK, PAPER
     from window_chrome import apply_window_chrome
 
 
@@ -78,6 +78,10 @@ def chest_status_from_line(line: str, current: str) -> str:
         return "已连接"
     if "请从托盘完全退出桌宠" in line:
         return "等待退出桌宠"
+    if "禁用指针监测" in line:
+        return "等待关闭设置"
+    if "同步宝箱时钟" in line:
+        return "时钟同步中"
     if "等待你在桌宠中登录" in line:
         return "等待登录"
     if "本地连接暂不可用" in line or "领取子进程异常退出" in line:
@@ -175,12 +179,12 @@ class HelperWindow:
         self.tap_hint = tk.StringVar()
 
         root.title("WTHelper · 桌宠助手")
-        root.geometry("900x450")
+        root.geometry("920x480")
         root.minsize(860, 440)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._configure_style()
         self._build()
-        root.after_idle(lambda: apply_window_chrome(root, PAPER))
+        root.after_idle(lambda: apply_window_chrome(root, PAPER, dark=True, text_color=INK))
         for value in (self.mode, self.count, self.rate, self.delay):
             value.trace_add("write", self._update_tap_hint)
         self._update_tap_hint()
@@ -310,11 +314,14 @@ class HelperWindow:
                     ("请从托盘完全退出桌宠", "请从托盘完全退出桌宠"),
                     ("等待你在桌宠中登录", "请先在桌宠中登录"),
                     ("桌宠当前隐藏", "请先显示桌宠"),
+                    ("禁用指针监测", "请关闭桌宠的「禁用指针监测」"),
+                    ("同步宝箱时钟", "等待桌宠同步宝箱时钟"),
                     ("可用敲击数不足", "可用敲击数不足 1,000"),
                     ("领取成功", "宝箱领取成功"),
                     ("预览：", "预览模式，不会领取"),
                     ("已触发", "正在确认领取结果"),
                     ("服务器冷却中", "冷却中，稍后重试"),
+                    ("被服务器拒绝", "服务器拒绝领取，稍后重试"),
                     ("本地连接暂不可用", "连接暂不可用，正在重试"),
                     ("领取子进程异常退出", "任务异常，正在重启"),
                     ("正在等待可领取宝箱", "正在等待可领取宝箱"),
@@ -377,10 +384,16 @@ class HelperWindow:
             self.desktop_probe_active = True
             self.next_desktop_probe = now + 10
             threading.Thread(target=self._probe_desktop, name="wuwa-desktop-status", daemon=True).start()
-        for job, start, stop in (("chest", self.chest_start, self.chest_stop), ("tap", self.tap_start, self.tap_stop)):
+        for job, start, stop, panel_name in (
+            ("chest", self.chest_start, self.chest_stop, "chest_panel"),
+            ("tap", self.tap_start, self.tap_stop, "tap_panel"),
+        ):
             active = self.manager.is_active(job)
             start.configure(state="disabled" if active or self.closing else "normal")
             stop.configure(state="normal" if active and job not in self.stop_requested and not self.closing else "disabled")
+            panel = getattr(self, panel_name, None)
+            if panel is not None and hasattr(panel, "set_active"):
+                panel.set_active(active)
         if self.closing and not self.manager.is_active("chest") and not self.manager.is_active("tap"):
             remaining = self.manager.poll_events()
             if remaining:

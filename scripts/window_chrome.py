@@ -16,7 +16,13 @@ def colorref(color: str) -> int:
     return red | green << 8 | blue << 16
 
 
-def apply_window_chrome(root: tk.Tk, background: str) -> None:
+def apply_window_chrome(
+    root: tk.Tk,
+    background: str,
+    *,
+    dark: bool = False,
+    text_color: str | None = None,
+) -> None:
     """Color the native frame on supported Windows versions, keeping its controls."""
     if os.name != "nt":
         return
@@ -32,9 +38,16 @@ def apply_window_chrome(root: tk.Tk, background: str) -> None:
         dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
                                              ctypes.c_void_p, wintypes.DWORD]
         dwm.DwmSetWindowAttribute.restype = ctypes.c_long
-        value = wintypes.DWORD(colorref(background))
+        attributes: list[tuple[int, wintypes.DWORD]] = []
+        if dark:
+            attributes.append((20, wintypes.DWORD(1)))
+        bg_value = wintypes.DWORD(colorref(background))
+        attributes.append((34, bg_value))
+        attributes.append((35, bg_value))
+        if text_color is not None:
+            attributes.append((36, wintypes.DWORD(colorref(text_color))))
         # Unsupported Windows versions return an HRESULT and retain system styling.
-        for attribute in (34, 35):  # border and caption colors
-            dwm.DwmSetWindowAttribute(handle, attribute, ctypes.byref(value), ctypes.sizeof(value))
+        for attribute, attr_value in attributes:
+            dwm.DwmSetWindowAttribute(handle, attribute, ctypes.byref(attr_value), ctypes.sizeof(attr_value))
     except (OSError, AttributeError, tk.TclError, ValueError):
         pass
