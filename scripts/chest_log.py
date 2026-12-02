@@ -12,11 +12,13 @@ from typing import BinaryIO
 MAX_READ_BYTES = 64 * 1024
 MAX_LINE_BYTES = 8 * 1024
 CHEST_REQUEST = "POST api/frontend/chests/open"
-COOLDOWN_CODE = re.compile(r"(?<![A-Za-z0-9_])code=70006(?![0-9])")
+CHEST_STRUCTURED_REQUEST = 'path="api/frontend/chests/open"'
+CHEST_ERROR_CODES = frozenset(("70003", "70004", "70005", "70006", "70008"))
+COOLDOWN_CODE = re.compile(r"(?<![A-Za-z0-9_])(?:business_code|code)=(7000[34568])(?![0-9])")
 
 
 class ChestErrorTail:
-    """Identify a new 70006 chest error without returning native log contents."""
+    """Identify a new chest business error without returning native log contents."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -55,7 +57,7 @@ class ChestErrorTail:
             self._forget_file()
 
     def poll(self) -> str | None:
-        """Return '70006' once for a matching complete line written after mark."""
+        """Return the last matched chest error code for complete lines written after mark."""
         if not self._armed:
             return None
         try:
@@ -92,7 +94,7 @@ class ChestErrorTail:
         else:
             self._partial = tail
 
-        found = False
+        matched_code: str | None = None
         for line in lines:
             if len(line) > MAX_LINE_BYTES:
                 continue
@@ -100,6 +102,8 @@ class ChestErrorTail:
                 text = line.decode("utf-8")
             except UnicodeDecodeError:
                 continue
-            if CHEST_REQUEST in text and COOLDOWN_CODE.search(text):
-                found = True
-        return "70006" if found else None
+            if CHEST_REQUEST in text or CHEST_STRUCTURED_REQUEST in text:
+                match = COOLDOWN_CODE.search(text)
+                if match is not None:
+                    matched_code = match.group(1)
+        return matched_code

@@ -42,6 +42,12 @@ DEFAULT_PORT = 19227
 MIN_BALANCE = 1_000
 SIDES = ("left", "right")
 SIDE_NAMES = {"left": "左侧", "right": "右侧"}
+CHEST_REJECTION_REASONS = {
+    "70003": "客户端点击数异常",
+    "70004": "暂无可开启的宝箱",
+    "70005": "剩余点击数不足",
+    "70008": "活动未开始",
+}
 MAX_HTTP_BYTES = 1_048_576
 READY_GRACE_SECONDS = 10.0
 HEARTBEAT_SECONDS = 300.0
@@ -57,6 +63,11 @@ SNAPSHOT_FUNCTION = r"""function () {
   const store = document.querySelector('#app')?.__vue_app__
     ?.config.globalProperties.$pinia?._s?.get('GlobalState');
   const balance = Number(store?.totalClickCount);
+  let pointerDisabled = false;
+  try {
+    const rawSettings = globalThis.localStorage?.getItem('wuwatappo-settings');
+    if (rawSettings) pointerDisabled = JSON.parse(rawSettings)?.disablePointerMonitoring === true;
+  } catch {}
   const visible = (element) => {
     if (!element || !element.getClientRects().length) return false;
     const rect = element.getBoundingClientRect();
@@ -74,9 +85,14 @@ SNAPSHOT_FUNCTION = r"""function () {
     const anchor = document.querySelector('.reward-anchor--' + side);
     const button = anchor?.querySelector('button.reward-btn');
     const countdown = anchor?.querySelector('.reward-countdown');
+    const loading = !!button && (
+      button.getAttribute?.('aria-busy') === 'true'
+      || !!button.classList?.contains?.('reward-btn--loading')
+    );
     sides[side] = {
       ready: !!button,
-      clickable: !!button && !button.disabled && visible(button),
+      loading,
+      clickable: !!button && !button.disabled && !loading && !pointerDisabled && visible(button),
       countdown: (countdown?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 48)
     };
   }
@@ -86,6 +102,7 @@ SNAPSHOT_FUNCTION = r"""function () {
     loggedIn: !!store?.isLoggedIn,
     balance: Number.isFinite(balance) ? balance : 0,
     visible: visible(dock),
+    pointerDisabled,
     rewardCount: document.querySelectorAll(
       '.chest-reward-popup-layer .chest-drop-motion-root').length,
     sides
@@ -105,10 +122,12 @@ def click_expression(side: str) -> str:
       const state = (%s)();
       const side = %s;
       if (!state.supported || !state.loggedIn || !state.visible
-          || state.balance < 1000 || state.rewardCount > 0
-          || !state.sides[side].clickable) return {clicked: false};
+          || state.pointerDisabled || state.balance < 1000
+          || state.rewardCount > 0 || !state.sides[side].clickable) return {clicked: false};
       const button = document.querySelector('.reward-anchor--' + side + ' > button.reward-btn');
-      if (!button || button.disabled) return {clicked: false};
+      if (!button || button.disabled
+          || button.getAttribute?.('aria-busy') === 'true'
+          || button.classList?.contains?.('reward-btn--loading')) return {clicked: false};
       button.click();
       return {clicked: true, balance: state.balance};
     })()""" % (SNAPSHOT_FUNCTION, json.dumps(side))
@@ -119,6 +138,7 @@ class ChestState:
     ready: bool
     clickable: bool
     countdown: str
+    loading: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,6 +150,7 @@ class Snapshot:
     visible: bool
     reward_count: int
     sides: dict[str, ChestState]
+    pointer_disabled: bool = False
 
     @classmethod
     def parse(cls, value: Any) -> Snapshot:
@@ -149,19 +170,24 @@ class Snapshot:
             for name in ("main", "supported", "loggedIn", "visible"):
                 if type(value[name]) is not bool:
                     raise ValueError
+            pointer_disabled = value.get("pointerDisabled", False)
+            if type(pointer_disabled) is not bool:
+                raise ValueError
             sides: dict[str, ChestState] = {}
             for side in SIDES:
                 raw = value["sides"][side]
+                loading = raw.get("loading", False)
                 if (
                     type(raw["ready"]) is not bool
                     or type(raw["clickable"]) is not bool
+                    or type(loading) is not bool
                     or not isinstance(raw["countdown"], str)
                 ):
                     raise ValueError
-                sides[side] = ChestState(raw["ready"], raw["clickable"], raw["countdown"][:48])
+                sides[side] = ChestState(raw["ready"], raw["clickable"], raw["countdown"][:48], loading)
             return cls(
                 value["main"], value["supported"], value["loggedIn"], balance,
-                value["visible"], reward_count, sides,
+                value["visible"], reward_count, sides, pointer_disabled,
             )
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise AutoChestError("桌宠页面状态格式不受支持，已暂停领取。") from error
@@ -218,22 +244,33 @@ class ClaimController:
             chest = state.sides[side]
             if chest.clickable:
                 return "可领取"
+            if chest.loading:
+                return "时钟同步中"
             return chest.countdown or ("忙碌" if chest.ready else "等待")
+        pointer_note = "；已禁用指针监测" if state.pointer_disabled else ""
         self.log(
             f"状态心跳：{'已登录' if state.logged_in else '未登录'}；"
-            f"桌宠{'可见' if state.visible else '隐藏'}；可用敲击数 {state.balance:,.0f}；"
+            f"桌宠{'可见' if state.visible else '隐藏'}{pointer_note}；可用敲击数 {state.balance:,.0f}；"
             f"左侧 {side_status('left')}，右侧 {side_status('right')}。"
         )
 
-    def cooldown_rejected(self, now: float) -> None:
+    def api_rejected(self, code: str, now: float) -> None:
         if self.pending is None:
             return
         side = self.pending.side
         self.pending = None
-        self.cooldown_failures[side] += 1
-        delay = min(60, 10 * (2 ** min(self.cooldown_failures[side] - 1, 3)))
-        self.retry_after[side] = now + delay
-        self.log(f"触发{SIDE_NAMES[side]}宝箱后，桌宠日志显示服务器冷却中（70006）；{delay} 秒后重试。")
+        if code == "70006":
+            self.cooldown_failures[side] += 1
+            delay = min(60, 10 * (2 ** min(self.cooldown_failures[side] - 1, 3)))
+            self.retry_after[side] = now + delay
+            self.log(f"触发{SIDE_NAMES[side]}宝箱后，桌宠日志显示服务器冷却中（70006）；{delay} 秒后重试。")
+            return
+        self.retry_after[side] = now + 60
+        reason = CHEST_REJECTION_REASONS.get(code, "服务器拒绝")
+        self.log(f"触发{SIDE_NAMES[side]}宝箱被服务器拒绝（{code}：{reason}）；60 秒后重试。")
+
+    def cooldown_rejected(self, now: float) -> None:
+        self.api_rejected("70006", now)
 
     def step(self, state: Snapshot, click: Callable[[str], bool], now: float) -> None:
         if self.pending is not None:
@@ -264,6 +301,10 @@ class ClaimController:
         if not state.visible:
             self.ready_since = dict.fromkeys(SIDES, None)
             self.status("桌宠当前隐藏，等待恢复显示。")
+            return
+        if state.pointer_disabled:
+            self.ready_since = dict.fromkeys(SIDES, None)
+            self.status("桌宠已开启「禁用指针监测」，请关闭后再自动领取。")
             return
         if state.balance < MIN_BALANCE:
             self.ready_since = dict.fromkeys(SIDES, None)
@@ -304,6 +345,8 @@ class ClaimController:
             return
         if waiting_for_grace:
             self.status(f"宝箱已就绪，等待 {self.ready_grace:g} 秒冷却缓冲。")
+        elif any(state.sides[side].loading for side in SIDES):
+            self.status("等待桌宠同步宝箱时钟。")
         else:
             self.status("正在等待可领取宝箱；输入 0 退出。")
 
@@ -459,6 +502,9 @@ def discover_targets(port: int) -> list[str]:
         page = urlsplit(str(target.get("url", "")))
         if (page.scheme not in ("tauri", "http", "https")
                 or page.hostname not in ("localhost", "tauri.localhost")):
+            continue
+        route = page.fragment.split("?", 1)[0]
+        if route and route != "/":
             continue
         endpoint = urlsplit(str(target.get("webSocketDebuggerUrl", "")))
         if (endpoint.scheme != "ws" or endpoint.hostname not in ("127.0.0.1", "localhost")
@@ -633,11 +679,19 @@ def run(args: argparse.Namespace, stop: threading.Event) -> int:
             else:
                 try:
                     state = Snapshot.parse(client.evaluate(SNAPSHOT_EXPRESSION))
+                    def check_side_label(side: str) -> str:
+                        chest = state.sides[side]
+                        if chest.clickable:
+                            return "可点击"
+                        if chest.loading:
+                            return "时钟同步中"
+                        return "不可点击"
+                    pointer_note = "；已禁用指针监测" if state.pointer_disabled else ""
                     log(f"主页面{'受支持' if state.supported else '未初始化'}；"
-                        f"{'已登录' if state.logged_in else '未登录'}；"
+                        f"{'已登录' if state.logged_in else '未登录'}{pointer_note}；"
                         f"可用敲击数 {state.balance:,.0f}；"
-                        f"左侧{'可点击' if state.sides['left'].clickable else '不可点击'}，"
-                        f"右侧{'可点击' if state.sides['right'].clickable else '不可点击'}。")
+                        f"左侧{check_side_label('left')}，"
+                        f"右侧{check_side_label('right')}。")
                 finally:
                     client.close()
         return 0
@@ -719,8 +773,9 @@ def run(args: argparse.Namespace, stop: threading.Event) -> int:
                     break
                 state = Snapshot.parse(client.evaluate(SNAPSHOT_EXPRESSION))
                 controller.heartbeat(time.monotonic(), state)
-                if controller.pending is not None and error_tail is not None and error_tail.poll() == "70006":
-                    controller.cooldown_rejected(time.monotonic())
+                error_code = error_tail.poll() if controller.pending is not None and error_tail is not None else None
+                if error_code is not None:
+                    controller.api_rejected(error_code, time.monotonic())
                     stop.wait(min(args.interval, 1))
                     continue
                 def click(side: str) -> bool:

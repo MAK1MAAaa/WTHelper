@@ -120,6 +120,25 @@ class ChestErrorTailTests(unittest.TestCase):
         self.append(b"\xff POST api/frontend/chests/open code=70006\n")
         self.assertIsNone(self.tail.poll())
 
+    def test_v106_window_suffix_structured_log_and_chest_codes(self) -> None:
+        self.tail.mark()
+        self.append(
+            b'[2026-12-02][09:08:00][ERROR][app] [API] POST api/frontend/chests/open '
+            b'code=70006 request_id=abc window="main"\n'
+        )
+        self.assertEqual(self.tail.poll(), "70006")
+        self.append(
+            b'[2026-12-02][09:08:05][WARN][app] [CHEST] event=api_request_result '
+            b'path="api/frontend/chests/open" business_code=70006 result="failed"\n'
+        )
+        self.assertEqual(self.tail.poll(), "70006")
+        for code in ("70003", "70004", "70005", "70008"):
+            with self.subTest(code=code):
+                self.append(
+                    f'[2026-12-02][09:08:10][ERROR][app] [API] POST api/frontend/chests/open code={code} window="main"\n'.encode("utf-8")
+                )
+                self.assertEqual(self.tail.poll(), code)
+
 
 if __name__ == "__main__":
     unittest.main()

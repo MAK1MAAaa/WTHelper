@@ -43,6 +43,30 @@ class WindowChromeTests(unittest.TestCase):
     def test_unavailable_dwm_keeps_native_window_usable(self, _load: MagicMock) -> None:
         window_chrome.apply_window_chrome(MagicMock(), "#f4f3ef")
 
+    @patch("scripts.window_chrome.os.name", "nt")
+    @patch("scripts.window_chrome.ctypes.WinDLL", create=True)
+    def test_dark_mode_and_text_color_set_extended_attributes(self, load: MagicMock) -> None:
+        user32, dwm = MagicMock(), MagicMock()
+        user32.GetParent.return_value = 4321
+        load.side_effect = [user32, dwm]
+        root = MagicMock()
+        root.winfo_id.return_value = 1234
+        received = []
+        def capture(handle: int, attribute: int, value: object, size: int) -> int:
+            received.append((handle, attribute, ctypes.cast(value, ctypes.POINTER(wintypes.DWORD)).contents.value, size))
+            return 0
+        dwm.DwmSetWindowAttribute.side_effect = capture
+        window_chrome.apply_window_chrome(root, "#0f1419", dark=True, text_color="#edeae2")
+        self.assertEqual(
+            received,
+            [
+                (4321, 20, 1, ctypes.sizeof(wintypes.DWORD)),
+                (4321, 34, 0x19140F, ctypes.sizeof(wintypes.DWORD)),
+                (4321, 35, 0x19140F, ctypes.sizeof(wintypes.DWORD)),
+                (4321, 36, 0xE2EAED, ctypes.sizeof(wintypes.DWORD)),
+            ],
+        )
+
     @patch("scripts.window_chrome.os.name", "posix")
     @patch("scripts.window_chrome.ctypes.WinDLL", create=True)
     def test_non_windows_does_not_load_native_libraries(self, load: MagicMock) -> None:

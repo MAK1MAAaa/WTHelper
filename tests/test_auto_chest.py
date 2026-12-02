@@ -215,6 +215,52 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.controller.confirmed, 1)
         self.assertTrue(any("70006" in message for message in self.messages))
 
+    def test_pointer_disabled_and_loading_pause_clicking_with_clear_status(self) -> None:
+        self.controller.step(snapshot(pointerDisabled=True), self.click, 0)
+        self.assertIn("禁用指针监测", self.controller.last_status)
+        self.assertEqual(self.clicks, [])
+
+        loading_snap = snapshot(
+            sides={
+                "left": {"ready": True, "clickable": False, "countdown": "", "loading": True},
+                "right": {"ready": True, "clickable": False, "countdown": "", "loading": True},
+            }
+        )
+        self.controller.step(loading_snap, self.click, 1)
+        self.assertIn("同步宝箱时钟", self.controller.last_status)
+        self.assertEqual(self.clicks, [])
+
+    def test_non_cooldown_api_rejection_backs_off_sixty_seconds(self) -> None:
+        self.controller.step(snapshot(), self.click, 0)
+        self.controller.api_rejected("70005", 1)
+        self.assertIsNone(self.controller.pending)
+        self.assertEqual(self.controller.retry_after["left"], 61)
+        self.assertTrue(any("70005" in message for message in self.messages))
+
+    def test_discover_targets_skips_v106_auxiliary_windows(self) -> None:
+        targets = [
+            {"type": "page", "url": "http://tauri.localhost/#/", "webSocketDebuggerUrl": "ws://127.0.0.1:19227/devtools/page/main"},
+            {"type": "page", "url": "http://tauri.localhost/", "webSocketDebuggerUrl": "ws://127.0.0.1:19227/devtools/page/root"},
+            {"type": "page", "url": "http://tauri.localhost/#/login", "webSocketDebuggerUrl": "ws://127.0.0.1:19227/devtools/page/login"},
+            {"type": "page", "url": "http://tauri.localhost/#/toast", "webSocketDebuggerUrl": "ws://127.0.0.1:19227/devtools/page/toast"},
+            {"type": "page", "url": "http://tauri.localhost/#/about", "webSocketDebuggerUrl": "ws://127.0.0.1:19227/devtools/page/about"},
+            {"type": "page", "url": "http://tauri.localhost/#/oss-notice", "webSocketDebuggerUrl": "ws://127.0.0.1:19227/devtools/page/oss"},
+            {"type": "page", "url": "http://tauri.localhost/#/panel", "webSocketDebuggerUrl": "ws://127.0.0.1:19227/devtools/page/panel"},
+        ]
+        response = Mock(status=200)
+        response.read.return_value = json.dumps(targets).encode("utf-8")
+        connection = Mock()
+        connection.getresponse.return_value = response
+        with patch.object(app.http.client, "HTTPConnection", return_value=connection):
+            urls = app.discover_targets(19227)
+        self.assertEqual(
+            urls,
+            [
+                "ws://127.0.0.1:19227/devtools/page/main",
+                "ws://127.0.0.1:19227/devtools/page/root",
+            ],
+        )
+
     def test_heartbeat_is_bounded_and_reports_missing_status(self) -> None:
         self.controller.heartbeat(0, snapshot())
         self.controller.heartbeat(299, snapshot())
@@ -486,6 +532,8 @@ process.stdin.on('end', () => {
   for (const side of ['left', 'right']) {
     const button = element(); button.parentElement = parent;
     button.disabled = Boolean(o.busy);
+    button.getAttribute = (name) => (name === 'aria-busy' && o.loading ? 'true' : null);
+    button.classList = {contains: (name) => name === 'reward-btn--loading' && Boolean(o.loadingClass)};
     button.click = () => clicks.push(side);
     anchors[side] = {button, querySelector(selector) {
       if (selector === 'button.reward-btn') return o.ready === false ? null : button;
@@ -507,8 +555,16 @@ process.stdin.on('end', () => {
     },
     querySelectorAll() { return Array(o.rewardCount || 0).fill({}); }
   };
+  const localStorage = {
+    getItem(key) {
+      if (key === 'wuwatappo-settings' && o.pointerDisabled) {
+        return JSON.stringify({disablePointerMonitoring: true});
+      }
+      return null;
+    }
+  };
   const context = {
-    document, location: {hash: o.route ?? '#/'},
+    document, localStorage, location: {hash: o.route ?? '#/'},
     __TAURI_INTERNALS__: {metadata: {currentWindow: {label: 'main'}, currentWebview: {label: 'main'}}},
     getComputedStyle() { return {display: 'block', visibility: 'visible', opacity: '1'}; }
   };
@@ -539,11 +595,20 @@ class PageBridgeTests(unittest.TestCase):
 
     def test_click_rechecks_login_balance_visibility_busy_and_route(self) -> None:
         for options in ({"loggedIn": False}, {"balance": 999}, {"hidden": True},
-                        {"busy": True}, {"rewardCount": 1}, {"ready": False}, {"route": "#/panel"}):
+                        {"busy": True}, {"rewardCount": 1}, {"ready": False}, {"route": "#/panel"},
+                        {"pointerDisabled": True}, {"loading": True}, {"loadingClass": True}):
             with self.subTest(options=options):
                 result = self.evaluate(app.click_expression("left"), **options)
                 self.assertEqual(result["clicks"], [])
                 self.assertFalse(result["value"]["clicked"])
+
+    def test_snapshot_exposes_v106_pointer_disabled_and_loading_flags(self) -> None:
+        snap = app.Snapshot.parse(
+            self.evaluate(app.SNAPSHOT_EXPRESSION, pointerDisabled=True, loading=True)["value"]
+        )
+        self.assertTrue(snap.pointer_disabled)
+        self.assertTrue(snap.sides["left"].loading)
+        self.assertFalse(snap.sides["left"].clickable)
 
     def test_click_only_targets_requested_chest(self) -> None:
         result = self.evaluate(app.click_expression("right"))

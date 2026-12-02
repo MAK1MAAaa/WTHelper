@@ -64,6 +64,8 @@ class ChestStatusTests(unittest.TestCase):
             ("监督进程：领取子进程已启动（PID 123）；输入 0 可停止。", "启动中"),
             ("桌宠已运行但未启用本地连接。请从托盘完全退出桌宠；脚本会自动重新启动。", "等待退出桌宠"),
             ("等待你在桌宠中登录。", "等待登录"),
+            ("桌宠已开启「禁用指针监测」，请关闭后再自动领取。", "等待关闭设置"),
+            ("等待桌宠同步宝箱时钟。", "时钟同步中"),
             ("已连接桌宠主页面，开始检查宝箱。", "已连接"),
             ("本地连接暂不可用（CdpError），稍后重连；输入 0 退出。", "连接重试中"),
             ("已停止自动领取，本次确认领取 1 个宝箱。桌宠继续运行。", "已停止"),
@@ -198,6 +200,16 @@ class TkControlSmokeTests(unittest.TestCase):
         self.window._handle_event(gui.JobEvent("chest", "output", "已连接桌宠主页面，开始检查宝箱。"))
         self.assertEqual(self.window.chest_status.get(), "已连接")
         self.assertEqual(self.window.chest_detail.get(), "已连接，等待宝箱")
+
+    def test_v106_chest_messages_update_status_and_detail(self) -> None:
+        self.window._handle_event(gui.JobEvent("chest", "output", "桌宠已开启「禁用指针监测」，请关闭后再自动领取。"))
+        self.assertEqual(self.window.chest_status.get(), "等待关闭设置")
+        self.assertEqual(self.window.chest_detail.get(), "请关闭桌宠的「禁用指针监测」")
+        self.window._handle_event(gui.JobEvent("chest", "output", "等待桌宠同步宝箱时钟。"))
+        self.assertEqual(self.window.chest_status.get(), "时钟同步中")
+        self.assertEqual(self.window.chest_detail.get(), "等待桌宠同步宝箱时钟")
+        self.window._handle_event(gui.JobEvent("chest", "output", "触发左侧宝箱被服务器拒绝（70005：剩余点击数不足）；60 秒后重试。"))
+        self.assertEqual(self.window.chest_detail.get(), "服务器拒绝领取，稍后重试")
 
     def test_restore_error_is_shown_even_after_user_requests_stop(self) -> None:
         self.window.stop_requested.add("chest")
